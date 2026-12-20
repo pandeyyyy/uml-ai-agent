@@ -1,4 +1,4 @@
-import asyncio, base64, json, os, time
+import asyncio, base64, json, time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
@@ -12,17 +12,18 @@ from starlette.concurrency import run_in_threadpool
 from starlette.formparsers import MultiPartParser
 from starlette.responses import JSONResponse
 import db, plantuml as pu
+from architecture_agent import generate_initial, review_updates
 from extract import MAX_UPLOAD_BYTES, extract_text
-from ir import IR, ir_diff, make_ir
+from ir import IR, ir_diff, ir_system
 from llm import gemini
 from prompts import NAMES, system_prompt
 from renderers import render
 from security import ALLOWED_ORIGINS, admin_only, rate_limit
-from semantic import judge
+from semantic import apply_parser_syntax
+from settings import effective_model_name, get_settings
+from skills import skill_hash
 from validate import validator
 
-SEMANTIC_MIN = float(os.environ.get("SEMANTIC_MIN", "0.8"))
-AUTO_REVISE = os.environ.get("AUTO_REVISE", "1") == "1"
 ALL_TYPES = list(NAMES) + list(pu.PLANTUML_NAMES)
 UID = r"^[A-Za-z0-9_.@-]{1,64}$"
 
@@ -120,6 +121,11 @@ def check_types(types):
     if bad:
         raise HTTPException(400, f"Unsupported diagram types: {bad}. Supported: {ALL_TYPES}")
 
+def model_key(key):
+    if key is None and get_settings().model_provider == "gemini":
+        raise HTTPException(422, "X-Gemini-Key header is required when MODEL_PROVIDER=gemini")
+    return key or ""
+
 def b64(s): return base64.b64encode(s.encode()).decode()
 
 async def mermaid_diagram(ir, t, **meta):
@@ -151,7 +157,10 @@ async def pipeline(req: GenReq, key, model, use_cache=True):
     t0, types = time.time(), list(dict.fromkeys(req.diagram_types))
     cur = db.ir_current(req.user_id)
     prev_ir = IR.model_validate(cur["ir"]) if cur else None
-    ck = db.ckey(model, "ir:" + ",".join(sorted(types)), req.prompt, json.dumps(cur["ir"], sort_keys=True) if cur else "")
+    model = effective_model_name(model)
+    settings = get_settings()
+    ck = db.ckey(f"{settings.model_provider}:{model}", "ir:" + ",".join(sorted(types)), req.prompt,
+                 json.dumps(cur["ir"], sort_keys=True) if cur else "", context_hash=skill_hash())
     hit = db.cache_get(ck) if use_cache else None
     stats = dict(ir_ms=0.0, ir_retries=0, pu_repairs=0, revised=False, coverage=None)
     mer = [t for t in types if t in NAMES]
@@ -162,11 +171,15 @@ async def pipeline(req: GenReq, key, model, use_cache=True):
             ir, review, gen_user, warns = IR.model_validate(blob["ir"]), blob["review"], blob["gen_user"], []
         else:
             t1 = time.time()
-            ir, gen_user, stats["ir_retries"], warns = await make_ir(
-                client, key, model, req.prompt, types, (cur["prompt"], prev_ir) if cur else None)
+            agent_state = await generate_initial(
+                client, key, model, req.prompt, types,
+                (cur["prompt"], prev_ir) if cur else None,
+            )
+            ir, gen_user, warns = agent_state["ir"], agent_state["gen_user"], agent_state["warnings"]
+            stats["ir_retries"] = agent_state.get("total_retries", 0)
             stats["ir_ms"], review = (time.time() - t1) * 1000, None
         ver = db.ir_add(req.user_id, req.prompt, ir.model_dump(), types, cur["version"] if cur else None,
-                        gen_user, "update" if cur else "initial")
+                        gen_user, "update" if cur else "initial", model)
         yield {"event": "start", "user_type": "existing" if cur else "new", "ir_version": ver,
                "validation_engine": validator.engine, "cached": bool(hit), "ir_retries": stats["ir_retries"]}
         meta = {"cached": bool(hit), "is_update": bool(cur), "revised": False}
@@ -177,28 +190,60 @@ async def pipeline(req: GenReq, key, model, use_cache=True):
         for fut in asyncio.as_completed(tasks):
             d = await fut; stats["pu_repairs"] += d["repairs"]; results.append(d); yield d
         yield {"event": "changes", "changes": ir_diff(prev_ir, ir) if prev_ir else {}, "warnings": warns}
-        if review is None:
-            review = await judge(client, key, model, req.prompt, ir)
-            db.cache_set(ck, json.dumps({"ir": ir.model_dump(), "review": review, "gen_user": gen_user}))
-        yield {"event": "review", "revised": False, **review}
-        cov = review.get("coverage")
-        if not hit and AUTO_REVISE and cov is not None and cov < SEMANTIC_MIN and review["missing"]:
-            extra = "A reviewer found these requirements missing or weak. Add them:\n- " + "\n- ".join(review["missing"])
-            ir2, gen2, r2, _ = await make_ir(client, key, model, req.prompt, types, (req.prompt, ir), extra)
-            ver = db.ir_add(req.user_id, req.prompt, ir2.model_dump(), types, ver, gen2, "auto-revision")
-            stats["revised"], stats["ir_retries"] = True, stats["ir_retries"] + r2
-            meta = {**meta, "revised": True}
-            results = []
-            for t in mer:
-                results.append(await mermaid_diagram(ir2, t, **meta)); yield results[-1]
-            tasks = [asyncio.create_task(plantuml_diagram(client, key, model, ir2, req.prompt, t, **meta)) for t in pus]
-            for fut in asyncio.as_completed(tasks):
-                d = await fut; stats["pu_repairs"] += d["repairs"]; results.append(d); yield d
-            review = await judge(client, key, model, req.prompt, ir2)
-            db.cache_set(ck, json.dumps({"ir": ir2.model_dump(), "review": review, "gen_user": gen2}))
-            yield {"event": "changes", "changes": ir_diff(ir, ir2), "warnings": [], "revised": True}
-            yield {"event": "review", "revised": True, **review}
-            yield {"event": "version", "ir_version": ver}
+        if hit:
+            review = apply_parser_syntax(review, types, results)
+            db.ir_review_set(req.user_id, ver, review.get("rubric_score"), review.get("quality"))
+            yield {"event": "review", "revised": False, **review}
+        else:
+            agent_state = {
+                **agent_state, "client": client, "key": key, "model": model,
+                "prompt": req.prompt, "types": types, "ir": ir, "gen_user": gen_user,
+                "phase": "review", "warnings": warns, "total_retries": stats["ir_retries"],
+            }
+            initial_ir = ir
+            async for update in review_updates(agent_state):
+                for node, values in update.items():
+                    agent_state.update(values)
+                    if node == "validate_schema" and agent_state.get("revision_count") == 1 and not agent_state.get("schema_error"):
+                        ir = agent_state["ir"]
+                        gen_user = agent_state["gen_user"]
+                        ver = db.ir_add(req.user_id, req.prompt, ir.model_dump(), types, ver,
+                                        gen_user, "auto-revision", model)
+                        stats["revised"] = True
+                        stats["ir_retries"] = agent_state.get("total_retries", stats["ir_retries"])
+                        meta = {**meta, "revised": True}
+                        results = []
+                        for t in mer:
+                            results.append(await mermaid_diagram(ir, t, **meta)); yield results[-1]
+                        tasks = [asyncio.create_task(plantuml_diagram(client, key, model, ir, req.prompt, t, **meta))
+                                 for t in pus]
+                        for fut in asyncio.as_completed(tasks):
+                            d = await fut; stats["pu_repairs"] += d["repairs"]; results.append(d); yield d
+                    elif node == "semantic_review":
+                        review = apply_parser_syntax(agent_state["review"], types, results)
+                        db.ir_review_set(req.user_id, ver, review.get("rubric_score"), review.get("quality"))
+                        if agent_state.get("revision_count") == 1:
+                            yield {"event": "changes", "changes": ir_diff(initial_ir, ir),
+                                   "warnings": [], "revised": True}
+                            yield {"event": "review", "revised": True, **review}
+                            yield {"event": "version", "ir_version": ver}
+                            db.cache_set(ck, json.dumps({"ir": ir.model_dump(), "review": review,
+                                                         "gen_user": gen_user}))
+                        else:
+                            db.cache_set(ck, json.dumps({"ir": ir.model_dump(), "review": review,
+                                                         "gen_user": gen_user}))
+                            yield {"event": "review", "revised": False, **review}
+            stats["ir_retries"] = agent_state.get("total_retries", stats["ir_retries"])
+        review = review or {"coverage": None}
+        final_metadata = {
+            "user_id": req.user_id, "diagram_type": types, "ir_version": ver, "model": model,
+            "had_human_edit": False, "cached": bool(hit),
+            "rubric_score": review.get("rubric_score"), "quality": review.get("quality"),
+        }
+        db.art_trajectory_add(
+            req.user_id, ver, ir_system(types), gen_user, ir.model_dump_json(exclude_defaults=True),
+            final_metadata, True, all(item["valid"] for item in results), review.get("coverage"),
+        )
     db.metric_add({"user_id": req.user_id, "request_ms": (time.time() - t0) * 1000, "ir_ms": stats["ir_ms"],
                    "ir_retries": stats["ir_retries"], "coverage": review.get("coverage"), "n_diagrams": len(results),
                    "n_invalid": sum(1 for d in results if not d["valid"]), "cache_hit": bool(hit),
@@ -206,12 +251,13 @@ async def pipeline(req: GenReq, key, model, use_cache=True):
     yield {"event": "done"}
 
 @app.post("/generate/stream")
-async def generate_stream(req: GenReq, request: Request, x_gemini_key: str = Header(...),
+async def generate_stream(req: GenReq, request: Request, x_gemini_key: Optional[str] = Header(None),
                           x_gemini_model: str = Header("gemini-3.5-flash-lite")):
     rate_limit(request); check_types(req.diagram_types)
+    key = model_key(x_gemini_key)
     async def gen():
         try:
-            async for ev in pipeline(req, x_gemini_key, x_gemini_model):
+            async for ev in pipeline(req, key, x_gemini_model):
                 yield f"data: {json.dumps(ev)}\n\n"
         except HTTPException as e:
             yield f"data: {json.dumps({'event': 'error', 'status': e.status_code, 'detail': e.detail})}\n\n"
@@ -220,12 +266,13 @@ async def generate_stream(req: GenReq, request: Request, x_gemini_key: str = Hea
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
 @app.post("/generate")
-async def generate(req: GenReq, request: Request, x_gemini_key: str = Header(...),
+async def generate(req: GenReq, request: Request, x_gemini_key: Optional[str] = Header(None),
                    x_gemini_model: str = Header("gemini-3.5-flash-lite")):
     """Non-streaming version: same pipeline, returns the final diagrams in one response."""
     rate_limit(request); check_types(req.diagram_types)
+    key = model_key(x_gemini_key)
     diagrams, meta = {}, {}
-    async for ev in pipeline(req, x_gemini_key, x_gemini_model):
+    async for ev in pipeline(req, key, x_gemini_model):
         e = ev["event"]
         if e == "diagram": diagrams[ev["diagram_type"]] = {k: v for k, v in ev.items() if k != "event"}
         elif e in ("start", "changes", "review"): meta[e] = {k: v for k, v in ev.items() if k != "event"}
@@ -249,14 +296,15 @@ async def extract(request: Request, file: UploadFile = File(...)):
     return await run_in_threadpool(extract_text, file.filename or "", data)
 
 @app.post("/repair")
-async def repair(req: RepairReq, request: Request, x_gemini_key: str = Header(...),
+async def repair(req: RepairReq, request: Request, x_gemini_key: Optional[str] = Header(None),
                  x_gemini_model: str = Header("gemini-3.5-flash-lite")):
     """Frontend calls this if its own mermaid.parse() fails (Mermaid types only)."""
     rate_limit(request)
     if req.diagram_type not in NAMES:
         raise HTTPException(400, "Repair is only available for Mermaid diagram types.")
+    key = model_key(x_gemini_key)
     async with httpx.AsyncClient(timeout=90) as client:
-        code = await gemini(client, x_gemini_key, x_gemini_model, system_prompt(req.diagram_type),
+        code = await gemini(client, key, x_gemini_model, system_prompt(req.diagram_type),
                             f"This Mermaid code fails to parse.\nError: {req.error}\n\nCode:\n{req.code}\n\nReturn the full corrected code only.")
     err = await validator.check(code, req.diagram_type)
     return {"code": code, "valid": err is None, "warning": err}
@@ -270,7 +318,11 @@ async def restore(req: RestoreReq):
     """Make an old version current again (creates a new version) and re-render without any LLM call."""
     row = db.ir_get(req.user_id, req.version)
     if not row: raise HTTPException(404, "Version not found")
-    ver = db.ir_add(req.user_id, row["prompt"], row["ir"], row["types"], req.version, row["gen_user"], f"restore of v{req.version}")
+    ver = db.ir_add(
+        req.user_id, row["prompt"], row["ir"], row["types"], req.version, row["gen_user"],
+        f"restore of v{req.version}", row.get("model") or effective_model_name("gemini-3.5-flash-lite"),
+        row.get("rubric_score"), row.get("quality"),
+    )
     ir = IR.model_validate(row["ir"])
     out = [{k: v for k, v in (await mermaid_diagram(ir, t, cached=True, is_update=True, revised=False)).items() if k != "event"}
            for t in row["types"] if t in NAMES]
@@ -282,7 +334,21 @@ def feedback(f: FeedbackReq, request: Request):
     rate_limit(request); check_types([f.diagram_type])
     if f.reward not in (-1, 1):
         raise HTTPException(400, "reward must be +1 or -1")
+    version = db.ir_get(f.user_id, f.ir_version) if f.ir_version is not None else None
+    f.model = (version.get("model") if version else None) or effective_model_name(
+        f.model or "gemini-3.5-flash-lite"
+    )
+    if version and not db.art_trajectory_exists(f.user_id, f.ir_version):
+        db.art_trajectory_add(
+            f.user_id, f.ir_version, ir_system(version["types"]), version["gen_user"],
+            json.dumps(version["ir"], ensure_ascii=False),
+            {"user_id": f.user_id, "diagram_type": version["types"], "ir_version": f.ir_version,
+             "model": f.model, "had_human_edit": False, "feedback_only": True},
+            True, False, None,
+        )
     db.feedback_add(f.model_dump())
+    if f.ir_version is not None:
+        db.art_trajectory_feedback(f.user_id, f.ir_version)
     return {"status": "saved"}
 
 @app.get("/history/{user_id}")
@@ -306,7 +372,10 @@ def metrics(): return db.metrics_summary()
 
 @app.get("/health")
 def health():
-    return {"ok": True, "validation_engine": validator.engine, "plantuml": bool(pu.PLANTUML_URL)}
+    settings = get_settings()
+    return {"ok": True, "validation_engine": validator.engine, "plantuml": bool(pu.PLANTUML_URL),
+            "model_provider": settings.model_provider,
+            "model": settings.art_model_name if settings.model_provider == "art_local" else None}
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 if FRONTEND_DIR.is_dir():

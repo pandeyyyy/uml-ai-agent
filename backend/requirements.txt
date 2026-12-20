@@ -5,3 +5,5 @@ pydantic>=2.9
 python-multipart>=0.0.9
 pypdf>=4.0
 python-docx>=1.1
+langgraph>=0.2
+# Optional local ART integration: pip install "openpipe-art[backend,langgraph]>=0.5.9"

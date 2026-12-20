@@ -4,6 +4,7 @@ from typing import List, Optional, Literal
 from pydantic import BaseModel, ValidationError
 from fastapi import HTTPException
 from llm import gemini
+from skills import build_generation_context
 
 SECTIONS = {
     "sequence": ["actors", "components", "interactions"],
@@ -78,7 +79,7 @@ def sections_for(types):
 
 def ir_system(types):
     secs = sections_for(types)
-    return ("You are a senior software architect. Convert the system description into ONE consistent "
+    base = ("You are a senior software architect. Convert the system description into ONE consistent "
             "architecture as JSON. Reply with JSON only.\n"
             f"Fill ONLY these sections: {', '.join(secs)}. Leave every other section as an empty list.\n"
             "Rules: ids are short unique snake_case ASCII; the SAME element must use the SAME id in every "
@@ -87,6 +88,7 @@ def ir_system(types):
             "requirement in the description; limits: at most 25 components, 15 classes, 30 interactions; "
             "short labels, no quotes or markup inside labels.\n"
             f"Shape example (fill only the requested sections):\n{EXAMPLE}")
+    return f"{base}\n\nDIAGRAM SKILL CONTEXT:\n{build_generation_context(types)}"
 
 def clean_id(s):
     return re.sub(r"[^A-Za-z0-9_]+", "_", str(s).strip()).strip("_") or "x"
@@ -165,8 +167,7 @@ def ir_diff(old: IR, new: IR):
             out[sec] = {"added": added, "removed": removed, "changed": changed}
     return out
 
-async def make_ir(client, key, model, prompt, types, prev=None, extra=""):
-    """prev = (previous_prompt, previous_IR) for updates. Returns (ir, user_message, retries, warnings)."""
+def ir_user_message(prompt, prev=None, extra=""):
     if prev:
         user = (f"Previous description:\n{prev[0]}\n\nPrevious architecture JSON:\n{prev[1].model_dump_json()}\n\n"
                 f"Updated description:\n{prompt}\n\nReturn the FULL updated JSON. Keep ids, names and details of "
@@ -175,18 +176,31 @@ async def make_ir(client, key, model, prompt, types, prev=None, extra=""):
         user = f"System description:\n{prompt}"
     if extra:
         user += f"\n\n{extra}"
-    system, note, retries = ir_system(types), "", 0
+    return user
+
+async def generate_ir_text(client, key, model, prompt, types, prev=None, extra="", retry_note=""):
+    """Generate one raw architecture response; validation and retrying are handled by the agent."""
+    user = ir_user_message(prompt, prev, extra)
+    return await gemini(client, key, model, ir_system(types), user + retry_note, json_mode=True)
+
+def validate_ir_text(text, types, prev=None):
+    """Parse, merge and normalize one generated response."""
+    ir = parse_ir(text)
+    if prev:
+        ir = merge_unrequested(prev[1], ir, types)
+    return normalize(ir)
+
+async def make_ir(client, key, model, prompt, types, prev=None, extra=""):
+    """Compatibility wrapper. Returns (ir, user_message, retries, warnings)."""
+    user, note, retries = ir_user_message(prompt, prev, extra), "", 0
     while True:
-        text = await gemini(client, key, model, system, user + note, json_mode=True)
+        text = await generate_ir_text(client, key, model, prompt, types, prev, extra, note)
         try:
-            ir = parse_ir(text)
+            ir, warns = validate_ir_text(text, types, prev)
             break
         except (ValueError, ValidationError) as e:
             if retries >= 2:
                 raise HTTPException(502, f"Model did not return a valid architecture JSON: {str(e)[:200]}")
             retries += 1
             note = f"\n\nYour previous reply was invalid ({str(e)[:300]}). Return corrected JSON only."
-    if prev:
-        ir = merge_unrequested(prev[1], ir, types)
-    ir, warns = normalize(ir)
     return ir, user, retries, warns

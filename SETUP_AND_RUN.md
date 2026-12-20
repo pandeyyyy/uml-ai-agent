@@ -39,19 +39,27 @@ http://localhost:8000/docs    ->  API docs
 ## Folder layout
 uml-chat/
   setup.bat, run_all.bat, plantuml.jar, SETUP_AND_RUN.md, VSCODE_AGENT_PROMPT.txt
-  backend/   main.py db.py ir.py renderers.py semantic.py plantuml.py llm.py security.py
+  backend/   main.py db.py ir.py architecture_agent.py art_integration.py settings.py
+             renderers.py semantic.py plantuml.py llm.py security.py
              export_art.py prompts.py validate.py requirements.txt
              validator/ (Node Mermaid parser)   eval/ (run_eval.py, prompts.json)
+             tests/ (focused backend tests)   SOLUTION.md
+  scripts/   train_art.py (manual ART training only)
   frontend/  index.html style.css app.js
 
 ## Environment variables (set in run_all.bat)
 ADMIN_TOKEN, PLANTUML_URL, ALLOWED_ORIGINS, RATE_LIMIT_PER_MIN (20), SEMANTIC_MIN (0.8),
-AUTO_REVISE (1), GEMINI_THINKING_OFF (1), DB_PATH (uml.db)
+AUTO_REVISE (1), GEMINI_THINKING_OFF (1), DB_PATH (uml.db), MODEL_PROVIDER (gemini),
+ART_BASE_URL, ART_MODEL_NAME, ART_API_KEY, ART_REWARD_SYNTAX_REPAIR_PENALTY,
+ART_REWARD_VALID_JSON_WEIGHT, ART_REWARD_DIAGRAMS_VALID_WEIGHT, ART_REWARD_SEMANTIC_COVERAGE_WEIGHT,
+RUBRIC_REWARD_WEIGHT (0.2)
 
 ## Trainer data and evaluation
 Trainer data:  backend\.venv\Scripts\activate  then  python export_art.py > trajectories.jsonl
+Training (manual): from the project root, run `python scripts\train_art.py backend\trajectories.jsonl --base-model Qwen/Qwen2.5-7B-Instruct`
 Evaluation:    set GEMINI_API_KEY=your-key  then  python -m eval.run_eval   (run inside backend)
-Note: the actual ART training run is not included; see the design document.
+Optional ART:  `python -m pip install "openpipe-art[backend,langgraph]>=0.5.9"` inside backend\.venv
+Note: ART cannot train Gemini itself; use an open-weights model for ART training. Training requires separate ART/GPU setup and never runs automatically.
 
 ## Troubleshooting
 'python' / 'node' / 'java' not recognized -> reopen VS Code or restart the PC after installing.
