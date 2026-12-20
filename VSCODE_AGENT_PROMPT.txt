@@ -1,0 +1,16 @@
+You are helping me run a project on Windows without Docker. The project folder is "uml-chat" (already unzipped and open in VS Code).
+Do these steps in order. Use the VS Code terminal. After each step tell me the result in one line. Stop and ask me only if a step fails twice.
+
+1. Check tools: run `python --version`, `node --version`, `java -version`, `dot -V`.
+   If any is missing, install it with winget (Python.Python.3.12, OpenJS.NodeJS.LTS, EclipseAdoptium.Temurin.17.JRE, Graphviz.Graphviz),
+   then tell me to restart VS Code and continue from step 1.
+2. Run setup: in the project root run `.\setup.bat` (it creates backend\.venv, runs pip install and npm install in backend\validator).
+   Confirm backend\validator\node_modules exists and `backend\.venv\Scripts\python -c "import fastapi, httpx, pydantic"` works.
+3. Start everything: run `.\run_all.bat`. This opens 3 windows (PlantUML on 8080, backend on 8000, frontend on 5500).
+4. Verify: open http://localhost:8000/health. Expected: {"ok":true,"validation_engine":"mermaid-node","plantuml":true}.
+   - If validation_engine is "heuristic": run `npm install` inside backend\validator and restart the backend window.
+   - If plantuml is false: the backend was not started through run_all.bat; restart it from there.
+5. Open http://localhost:5500. The sidebar should show "Backend OK | validation: mermaid-node | PlantUML: on".
+6. Tell me to paste my Gemini API key in the sidebar and test: User ID alice, prompt "A library management system with book lending, returns and fines", types sequence + class + component, click Generate.
+   Expected: banner "New user", three diagram cards that render, a "Requirement coverage" line.
+7. Do not change any source code unless a step fails. If something fails, read the error in the Backend window, fix only the cause, and tell me what you changed.

@@ -1,0 +1,7 @@
+backend/.venv/
+backend/validator/node_modules/
+backend/uml.db*
+__pycache__/
+*.py[cod]
+.env
+.env.*

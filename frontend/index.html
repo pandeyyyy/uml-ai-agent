@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UML Chat</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+</head>
+<body>
+<aside>
+  <h1>UML Chat</h1>
+  <div id="health" class="sm">Checking backend...</div>
+  <label id="base-label">Backend URL</label><input type="text" id="base" value="http://127.0.0.1:8000">
+  <label>Gemini API key (kept in this tab only)</label><input type="password" id="key" placeholder="AIza...">
+  <label>Model</label><input type="text" id="model" value="gemini-3.5-flash-lite">
+  <label>User ID (same ID = existing user)</label><input type="text" id="uid" value="user1">
+  <label>Diagram types</label><div id="types"></div><div id="featureNotice" class="sm"></div>
+  <label>Versions of this user</label>
+  <div id="versions" class="sm">none yet</div>
+  <label id="admin-label">Admin (token from ADMIN_TOKEN)</label>
+  <input type="password" id="admin" placeholder="admin token">
+  <div class="row" id="admin-actions"><button id="dlart">Download trainer data</button><button id="metrics">Metrics</button></div>
+</aside>
+<main>
+  <div id="chat"><div class="sm">Describe a software system and pick diagram types. Submit again with the same User ID to update your diagrams.</div></div>
+  <form id="f"><textarea id="prompt" placeholder="e.g. A compliance monitoring tool that pulls SEBI circulars, parses them into a clause table, runs gap analysis and impact analysis..."></textarea><button class="p" id="go">Generate</button></form>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
