@@ -219,6 +219,28 @@ async function restore(version){
   } catch (e) { alert("Restore failed: "+netMsg(e)); }
 }
 
+// ---------- attach a document (PDF, DOCX, TXT, MD) ----------
+const MAX_FILE_MB = 5, MAX_PROMPT = 8000;
+$("#file").onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const info = $("#fileinfo");
+  if (!/\.(pdf|docx|txt|md)$/i.test(f.name)) { info.textContent = "Unsupported file type. Use PDF, DOCX, TXT or MD."; e.target.value = ""; return; }
+  if (f.size > MAX_FILE_MB * 1024 * 1024) { info.textContent = `File too large (maximum ${MAX_FILE_MB} MB).`; e.target.value = ""; return; }
+  info.textContent = "Reading " + f.name + "...";
+  try {
+    const fd = new FormData(); fd.append("file", f);
+    const r = await fetch(base() + "/extract", {method: "POST", body: fd});
+    if (!r.ok) throw new Error(r.status === 429 ? "Too many requests. Please wait a minute." : await errMsg(r));
+    const j = await r.json(), box = $("#prompt"), typed = box.value.trim();
+    box.value = (typed ? typed + "\n\n" : "") + "Requirements from " + j.filename + ":\n" + j.text;
+    let msg = `Added ${j.chars} characters from ${j.filename}.`;
+    if (j.truncated) msg += ` The file was longer than ${j.chars} characters, so only the first part was used.`;
+    if (box.value.length > MAX_PROMPT) msg += ` The prompt is now over ${MAX_PROMPT} characters; shorten it before generating.`;
+    info.textContent = msg + " You can edit the text before generating.";
+  } catch (err) { info.textContent = "Could not read file: " + netMsg(err); }
+  finally { e.target.value = ""; }
+};
+
 // ---------- admin ----------
 async function adminGet(path){
   const r = await fetch(base()+path, {headers:{"X-Admin-Token":$("#admin").value.trim()}});

@@ -3,12 +3,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+from starlette.formparsers import MultiPartParser
+from starlette.responses import JSONResponse
 import db, plantuml as pu
+from extract import MAX_UPLOAD_BYTES, extract_text
 from ir import IR, ir_diff, make_ir
 from llm import gemini
 from prompts import NAMES, system_prompt
@@ -31,6 +35,52 @@ async def lifespan(app):
 app = FastAPI(title="UML Chat Backend", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["GET", "POST"],
                    allow_headers=["Content-Type", "X-Gemini-Key", "X-Gemini-Model", "X-Admin-Token"])
+
+_MAX_EXTRACT_BODY_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
+MultiPartParser.spool_max_size = _MAX_EXTRACT_BODY_BYTES
+
+class ExtractBodyLimitMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != "/extract":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        declared = headers.get(b"content-length", b"").decode("latin-1")
+        detail = f"File too large (maximum {MAX_UPLOAD_BYTES // 1024 // 1024} MB)."
+        if declared.isdigit() and int(declared) > _MAX_EXTRACT_BODY_BYTES:
+            await JSONResponse(status_code=413, content={"detail": detail})(scope, receive, send)
+            return
+
+        body = bytearray()
+        more_body = True
+        while more_body:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > _MAX_EXTRACT_BODY_BYTES:
+                await JSONResponse(status_code=413, content={"detail": detail})(scope, receive, send)
+                return
+            body.extend(chunk)
+            more_body = message.get("more_body", False)
+
+        buffered_body = bytes(body)
+        body_sent = False
+
+        async def receive_buffered():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": buffered_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, receive_buffered, send)
+
+app.add_middleware(ExtractBodyLimitMiddleware)
 
 @app.middleware("http")
 async def no_store(request: Request, call_next):
@@ -183,6 +233,20 @@ async def generate(req: GenReq, request: Request, x_gemini_key: str = Header(...
     return {"user_type": meta["start"]["user_type"], "ir_version": meta["start"]["ir_version"],
             "validation_engine": meta["start"]["validation_engine"], "changes": meta.get("changes", {}).get("changes", {}),
             "review": meta.get("review"), "diagrams": list(diagrams.values())}
+
+@app.post("/extract")
+async def extract(request: Request, file: UploadFile = File(...)):
+    """Read an uploaded PDF, DOCX, TXT or MD file and return its text so the user can review it as the prompt."""
+    rate_limit(request)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES + 64 * 1024:
+        raise HTTPException(413, f"File too large (maximum {MAX_UPLOAD_BYTES // 1024 // 1024} MB).")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"File too large (maximum {MAX_UPLOAD_BYTES // 1024 // 1024} MB).")
+    if not data:
+        raise HTTPException(400, "The file is empty.")
+    return await run_in_threadpool(extract_text, file.filename or "", data)
 
 @app.post("/repair")
 async def repair(req: RepairReq, request: Request, x_gemini_key: str = Header(...),

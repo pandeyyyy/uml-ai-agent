@@ -23,3 +23,4 @@ details textarea{height:140px;font-family:ui-monospace,monospace;font-size:12px;
 pre{white-space:pre-wrap;font-size:12px;background:var(--panel);border:1px solid var(--bd);border-radius:8px;padding:8px}
 form{display:flex;gap:8px;padding:12px;border-top:1px solid var(--bd);background:var(--panel)}form textarea{height:64px;resize:none}
 @media(max-width:760px){body{flex-direction:column;height:auto}aside{width:auto}}
+#attach{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 12px 0;background:var(--panel);border-top:1px solid var(--bd)}.filebtn{padding:6px 10px;border:1px solid var(--bd);border-radius:8px;cursor:pointer;font-size:13px}#attach + form{border-top:none}
